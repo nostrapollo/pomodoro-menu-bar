@@ -25,6 +25,14 @@ To install: `cp -R build/Pomodoro.app /Applications/`
 
 The app is ad-hoc signed, fine for running locally but not distributable/notarized.
 
+## Testing
+
+```sh
+./test.sh
+```
+
+Tests build with the Command Line Tools alone (no Xcode required): the pomodoro state machine (`PomodoroEngine`) compiles into a small test executable with its own assertion harness. Time-dependent tests inject a fixed clock, so they're deterministic.
+
 ## Usage
 
 Click the 🍅 in the menu bar:
@@ -35,4 +43,8 @@ Click the 🍅 in the menu bar:
 **Double-click** the menu bar item to restart the current phase from its full
 duration (or start a fresh focus session when idle). Right-click opens the
 menu instantly; a left click opens it after the double-click interval.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
 - Duration submenus set focus / break / long-break lengths
