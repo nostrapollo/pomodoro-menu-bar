@@ -3,55 +3,30 @@ import UserNotifications
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
 
-    enum Phase {
-        case focus, shortBreak, longBreak
-
-        var label: String {
-            switch self {
-            case .focus: return "Focus"
-            case .shortBreak: return "Break"
-            case .longBreak: return "Long break"
-            }
-        }
-
-        var symbol: String {
-            switch self {
-            case .focus: return "🍅"
-            case .shortBreak, .longBreak: return "☕️"
-            }
-        }
-    }
-
-    enum RunState { case idle, running, paused }
-
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
     private var tickTimer: Timer?
     private var clickTimer: Timer?
 
-    private var phase: Phase = .focus
-    private var runState: RunState = .idle
-    private var endDate: Date?
-    private var pausedRemaining: TimeInterval?
-
     private let defaults = UserDefaults.standard
-    private let sessionsUntilLongBreak = 4
+    private var engine: PomodoroEngine!
 
-    // MARK: - Settings (persisted)
+    // MARK: - Persistence
 
-    private var focusMinutes: Int {
-        get { defaults.object(forKey: "focusMinutes") as? Int ?? 25 }
-        set { defaults.set(newValue, forKey: "focusMinutes") }
-    }
-
-    private var shortBreakMinutes: Int {
-        get { defaults.object(forKey: "shortBreakMinutes") as? Int ?? 5 }
-        set { defaults.set(newValue, forKey: "shortBreakMinutes") }
-    }
-
-    private var longBreakMinutes: Int {
-        get { defaults.object(forKey: "longBreakMinutes") as? Int ?? 15 }
-        set { defaults.set(newValue, forKey: "longBreakMinutes") }
+    private var config: PomodoroConfig {
+        get {
+            PomodoroConfig(
+                focusMinutes: defaults.object(forKey: "focusMinutes") as? Int ?? 25,
+                shortBreakMinutes: defaults.object(forKey: "shortBreakMinutes") as? Int ?? 5,
+                longBreakMinutes: defaults.object(forKey: "longBreakMinutes") as? Int ?? 15
+            )
+        }
+        set {
+            defaults.set(newValue.focusMinutes, forKey: "focusMinutes")
+            defaults.set(newValue.shortBreakMinutes, forKey: "shortBreakMinutes")
+            defaults.set(newValue.longBreakMinutes, forKey: "longBreakMinutes")
+            engine.config = newValue
+        }
     }
 
     // Daily session counter, resets when the date changes.
@@ -75,6 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        engine = PomodoroEngine(config: config, completedFocusSessions: sessionsToday)
+
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         menu = NSMenu()
         menu.delegate = self
@@ -135,102 +112,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         statusItem.menu = nil
     }
 
-    /// Restarts the current phase from its full duration (double-click).
-    /// When idle, this kicks off a fresh focus session.
-    @objc private func restart() {
-        start(phase)
-    }
+    // MARK: - Timer actions
 
-    // MARK: - Engine
-
-    private func duration(for phase: Phase) -> TimeInterval {
-        switch phase {
-        case .focus: return TimeInterval(focusMinutes * 60)
-        case .shortBreak: return TimeInterval(shortBreakMinutes * 60)
-        case .longBreak: return TimeInterval(longBreakMinutes * 60)
-        }
-    }
-
-    private var remaining: TimeInterval {
-        switch runState {
-        case .idle: return duration(for: phase)
-        case .running: return max(0, endDate?.timeIntervalSinceNow ?? 0)
-        case .paused: return pausedRemaining ?? 0
-        }
-    }
-
-    private func start(_ newPhase: Phase) {
-        phase = newPhase
-        endDate = Date().addingTimeInterval(duration(for: newPhase))
-        pausedRemaining = nil
-        runState = .running
+    @objc private func startFocus() {
+        engine.start(.focus)
         updateTitle()
     }
 
-    @objc private func startFocus() { start(.focus) }
-
     @objc private func pause() {
-        guard runState == .running else { return }
-        pausedRemaining = remaining
-        endDate = nil
-        runState = .paused
+        engine.pause()
         updateTitle()
     }
 
     @objc private func resume() {
-        guard runState == .paused else { return }
-        endDate = Date().addingTimeInterval(pausedRemaining ?? 0)
-        pausedRemaining = nil
-        runState = .running
+        engine.resume()
+        updateTitle()
+    }
+
+    @objc private func restart() {
+        engine.restart()
         updateTitle()
     }
 
     @objc private func skip() {
-        completeCurrentPhase(skipped: true)
+        handle(completion: engine.skip())
+        updateTitle()
     }
 
     @objc private func reset() {
-        runState = .idle
-        phase = .focus
-        endDate = nil
-        pausedRemaining = nil
+        engine.reset()
         updateTitle()
     }
 
     private func tick() {
-        guard runState == .running else { return }
-        if remaining <= 0 {
-            completeCurrentPhase(skipped: false)
-        } else {
-            updateTitle()
-        }
+        handle(completion: engine.tick())
+        updateTitle()
     }
 
-    private func completeCurrentPhase(skipped: Bool) {
-        switch phase {
-        case .focus:
-            if !skipped {
-                sessionsToday += 1
-                let isLong = sessionsToday % sessionsUntilLongBreak == 0
-                notify(title: "Focus session complete 🍅",
-                       body: isLong ? "Great work — take a \(longBreakMinutes)-minute long break."
-                                    : "Take a \(shortBreakMinutes)-minute break.")
-                start(isLong ? .longBreak : .shortBreak)
-            } else {
-                // A skipped focus session doesn't count toward the long-break cycle.
-                start(.shortBreak)
-            }
-        case .shortBreak, .longBreak:
-            if !skipped {
-                notify(title: "Break's over ☕️",
-                       body: "Ready for another \(focusMinutes)-minute focus session?")
-            }
-            phase = .focus
-            runState = .idle
-            endDate = nil
-            pausedRemaining = nil
+    private func handle(completion: PhaseCompletion?) {
+        switch completion {
+        case .focusCompleted(let startedBreak, counted: true):
+            sessionsToday = engine.completedFocusSessions
+            let minutes = startedBreak == .longBreak ? engine.config.longBreakMinutes : engine.config.shortBreakMinutes
+            notify(title: "Focus session complete 🍅",
+                   body: startedBreak == .longBreak
+                        ? "Great work — take a \(minutes)-minute long break."
+                        : "Take a \(minutes)-minute break.")
+        case .breakCompleted:
+            notify(title: "Break's over ☕️",
+                   body: "Ready for another \(engine.config.focusMinutes)-minute focus session?")
+        case .focusCompleted(_, counted: false), nil:
+            break // Skips are silent.
         }
-        updateTitle()
     }
 
     // MARK: - Notifications
@@ -253,20 +186,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     // MARK: - Status item title
 
-    private func format(_ interval: TimeInterval) -> String {
-        let total = Int(interval.rounded(.up))
-        return String(format: "%d:%02d", total / 60, total % 60)
-    }
-
     private func updateTitle() {
-        var text = phase.symbol
-        switch runState {
-        case .idle: break
-        case .running: text += " " + format(remaining)
-        case .paused: text += " ⏸ " + format(remaining)
-        }
         statusItem.button?.attributedTitle = NSAttributedString(
-            string: text,
+            string: engine.statusText(),
             attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)]
         )
     }
@@ -277,16 +199,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         menu.removeAllItems()
 
         let status: String
-        switch runState {
-        case .idle: status = "Ready to focus (\(focusMinutes) min)"
-        case .running: status = "\(phase.label) — \(format(remaining)) left"
-        case .paused: status = "\(phase.label) paused — \(format(remaining)) left"
+        switch engine.runState {
+        case .idle: status = "Ready to focus (\(engine.config.focusMinutes) min)"
+        case .running: status = "\(engine.phase.label) — \(TimeFormatting.clock(engine.remaining())) left"
+        case .paused: status = "\(engine.phase.label) paused — \(TimeFormatting.clock(engine.remaining())) left"
         }
         menu.addItem(disabled(status))
         menu.addItem(disabled("Sessions today: \(sessionsToday)"))
         menu.addItem(.separator())
 
-        switch runState {
+        switch engine.runState {
         case .idle:
             menu.addItem(item("Start Focus", #selector(startFocus), key: "s"))
         case .running:
@@ -295,19 +217,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             menu.addItem(item("Resume", #selector(resume), key: "p"))
         }
 
-        if runState != .idle {
-            menu.addItem(item(phase == .focus ? "Skip to Break" : "Skip Break", #selector(skip)))
-            menu.addItem(item("Restart \(phase.label) (double-click 🍅)", #selector(restart)))
+        if engine.runState != .idle {
+            menu.addItem(item(engine.phase == .focus ? "Skip to Break" : "Skip Break", #selector(skip)))
+            menu.addItem(item("Restart \(engine.phase.label) (double-click 🍅)", #selector(restart)))
             menu.addItem(item("Reset", #selector(reset), key: "r"))
         }
 
         menu.addItem(.separator())
         menu.addItem(durationsMenu(title: "Focus Duration", options: [15, 20, 25, 30, 45, 50],
-                                   current: focusMinutes, action: #selector(setFocusDuration(_:))))
+                                   current: engine.config.focusMinutes, action: #selector(setFocusDuration(_:))))
         menu.addItem(durationsMenu(title: "Break Duration", options: [3, 5, 10],
-                                   current: shortBreakMinutes, action: #selector(setShortBreakDuration(_:))))
+                                   current: engine.config.shortBreakMinutes, action: #selector(setShortBreakDuration(_:))))
         menu.addItem(durationsMenu(title: "Long Break Duration", options: [10, 15, 20, 30],
-                                   current: longBreakMinutes, action: #selector(setLongBreakDuration(_:))))
+                                   current: engine.config.longBreakMinutes, action: #selector(setLongBreakDuration(_:))))
 
         menu.addItem(.separator())
         menu.addItem(item("Quit Pomodoro", #selector(quit), key: "q"))
@@ -340,16 +262,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
 
     @objc private func setFocusDuration(_ sender: NSMenuItem) {
-        focusMinutes = sender.tag
-        if runState == .idle { updateTitle() }
+        var updated = config
+        updated.focusMinutes = sender.tag
+        config = updated
+        updateTitle()
     }
 
     @objc private func setShortBreakDuration(_ sender: NSMenuItem) {
-        shortBreakMinutes = sender.tag
+        var updated = config
+        updated.shortBreakMinutes = sender.tag
+        config = updated
     }
 
     @objc private func setLongBreakDuration(_ sender: NSMenuItem) {
-        longBreakMinutes = sender.tag
+        var updated = config
+        updated.longBreakMinutes = sender.tag
+        config = updated
     }
 
     @objc private func quit() {
