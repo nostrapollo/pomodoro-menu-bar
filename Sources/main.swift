@@ -25,7 +25,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     enum RunState { case idle, running, paused }
 
     private var statusItem: NSStatusItem!
+    private var menu: NSMenu!
     private var tickTimer: Timer?
+    private var clickTimer: Timer?
 
     private var phase: Phase = .focus
     private var runState: RunState = .idle
@@ -74,9 +76,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        let menu = NSMenu()
+        menu = NSMenu()
         menu.delegate = self
-        statusItem.menu = menu
+        // The menu is not permanently attached: clicks go to our action so we
+        // can tell single clicks (open menu) from double clicks (restart timer).
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(statusItemClicked)
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
 
         UNUserNotificationCenter.current().delegate = self
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
@@ -86,6 +94,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         tickTimer = timer
 
         updateTitle()
+    }
+
+    // MARK: - Status item clicks
+
+    @objc private func statusItemClicked() {
+        guard let event = NSApp.currentEvent else { return }
+
+        // Right-click opens the menu immediately.
+        if event.type == .rightMouseUp {
+            clickTimer?.invalidate()
+            clickTimer = nil
+            showMenu()
+            return
+        }
+
+        if event.clickCount >= 2 {
+            // Double click: cancel the pending menu and restart the timer.
+            clickTimer?.invalidate()
+            clickTimer = nil
+            restart()
+        } else {
+            // Single click: wait out the double-click interval before opening
+            // the menu, in case a second click turns this into a restart.
+            clickTimer?.invalidate()
+            clickTimer = Timer.scheduledTimer(withTimeInterval: NSEvent.doubleClickInterval, repeats: false) { [weak self] _ in
+                self?.clickTimer = nil
+                self?.showMenu()
+            }
+        }
+    }
+
+    private func showMenu() {
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        // Detach so the next click reaches our action instead of the menu.
+        statusItem.menu = nil
+    }
+
+    /// Restarts the current phase from its full duration (double-click).
+    /// When idle, this kicks off a fresh focus session.
+    @objc private func restart() {
+        start(phase)
     }
 
     // MARK: - Engine
@@ -244,6 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
         if runState != .idle {
             menu.addItem(item(phase == .focus ? "Skip to Break" : "Skip Break", #selector(skip)))
+            menu.addItem(item("Restart \(phase.label) (double-click 🍅)", #selector(restart)))
             menu.addItem(item("Reset", #selector(reset), key: "r"))
         }
 
